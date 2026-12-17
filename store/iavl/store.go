@@ -387,7 +387,14 @@ func (st *Store) Query(req abci.RequestQuery) (res abci.ResponseQuery) {
 		subspace := req.Data
 		res.Key = subspace
 
-		iterator := types.KVStorePrefixIterator(st, subspace)
+		// Even a cloned tree can use the shared fast index, which advances
+		// during commit. Walk the snapshot root instead of that live index.
+		var iterator types.Iterator
+		if snapshot, ok := tree.(*iavl.MutableTree); ok {
+			iterator = iavl.NewIterator(subspace, types.PrefixEndBytes(subspace), true, snapshot.ImmutableTree)
+		} else {
+			iterator = types.KVStorePrefixIterator(st, subspace)
+		}
 		for ; iterator.Valid(); iterator.Next() {
 			pairs.Pairs = append(pairs.Pairs, kv.Pair{Key: iterator.Key(), Value: iterator.Value()})
 		}

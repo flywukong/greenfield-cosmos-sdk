@@ -23,6 +23,7 @@ import (
 	"github.com/cosmos/cosmos-sdk/testutil/testdata"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
+	"github.com/cosmos/cosmos-sdk/types/kv"
 	"github.com/cosmos/cosmos-sdk/types/mempool"
 	"github.com/cosmos/cosmos-sdk/x/auth/signing"
 )
@@ -1210,6 +1211,74 @@ func TestABCI_Query(t *testing.T) {
 
 	res = suite.baseApp.Query(query)
 	require.Equal(t, value, res.Value)
+}
+
+func TestStoreQueryUsesCommittedSnapshot(t *testing.T) {
+	app := NewBaseAppSuite(t).baseApp
+	app.InitChain(abci.RequestInitChain{ConsensusParams: &tmproto.ConsensusParams{}})
+	key := []byte("record")
+	begin := func(height int64, value string) {
+		app.BeginBlock(abci.RequestBeginBlock{Header: tmproto.Header{Height: height}})
+		// Model the interval between flushing the delivery cache and committing IAVL.
+		app.CommitMultiStore().GetKVStore(capKey1).Set(key, []byte(value))
+	}
+	begin(1, "first")
+	app.Commit()
+	begin(2, "second")
+	app.Commit()
+	begin(3, "pending")
+
+	checkPrefix := func(height int64, want string) {
+		t.Helper()
+		res := app.Query(abci.RequestQuery{Path: "/store/key1/subspace", Data: key})
+		require.True(t, res.IsOK(), res.Log)
+		require.Equal(t, height, res.Height)
+		var pairs kv.Pairs
+		require.NoError(t, pairs.Unmarshal(res.Value))
+		require.Len(t, pairs.Pairs, 1)
+		require.Equal(t, []byte(want), pairs.Pairs[0].Value)
+	}
+	checkPrefix(2, "second")
+	app.Commit()
+	checkPrefix(3, "pending")
+
+	for height, want := range map[int64]string{2: "second", 3: "pending"} {
+		res := app.Query(abci.RequestQuery{Path: "/store/key1/key", Data: key, Height: height, Prove: true})
+		require.True(t, res.IsOK(), res.Log)
+		require.Equal(t, []byte(want), res.Value)
+		require.NotNil(t, res.ProofOps)
+		require.Len(t, res.ProofOps.Ops, 2)
+	}
+}
+
+func TestStoreQueryDuringCommit(t *testing.T) {
+	key := []byte("height")
+	app := NewBaseAppSuite(t, baseapp.SetIAVLDisableFastNode(false), func(app *baseapp.BaseApp) {
+		app.SetBeginBlocker(func(ctx sdk.Context, req abci.RequestBeginBlock) abci.ResponseBeginBlock {
+			ctx.KVStore(capKey1).Set(key, []byte(strconv.FormatInt(req.Header.Height, 10)))
+			return abci.ResponseBeginBlock{}
+		})
+	}).baseApp
+	app.InitChain(abci.RequestInitChain{ConsensusParams: &tmproto.ConsensusParams{}})
+	commit := func(height int64) {
+		app.BeginBlock(abci.RequestBeginBlock{Header: tmproto.Header{Height: height}})
+		app.Commit()
+	}
+	commit(1)
+	for height := int64(2); height <= 10; height++ {
+		result := make(chan abci.ResponseQuery, 1)
+		go func() {
+			result <- app.Query(abci.RequestQuery{Path: "/store/key1/subspace", Data: key})
+		}()
+		commit(height)
+		res := <-result
+		require.True(t, res.IsOK(), res.Log)
+		require.Contains(t, []int64{height - 1, height}, res.Height)
+		var pairs kv.Pairs
+		require.NoError(t, pairs.Unmarshal(res.Value))
+		require.Len(t, pairs.Pairs, 1)
+		require.Equal(t, strconv.FormatInt(res.Height, 10), string(pairs.Pairs[0].Value))
+	}
 }
 
 func TestABCI_GetBlockRetentionHeight(t *testing.T) {

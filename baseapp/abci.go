@@ -637,13 +637,13 @@ func (app *BaseApp) Query(req abci.RequestQuery) (res abci.ResponseQuery) {
 		}
 	}()
 
-	// when a client did not provide a query height, manually inject the latest
-	if req.Height == 0 {
-		app.queryStateMtx.RLock()
-		if app.queryState != nil {
-			req.Height = app.queryState.ms.LatestVersion()
-		}
-		app.queryStateMtx.RUnlock()
+	// Pin one committed snapshot for the height and store lookup. Iterating the
+	// live store would race with Commit flushing the delivery cache into IAVL.
+	app.queryStateMtx.RLock()
+	qs := app.queryState
+	app.queryStateMtx.RUnlock()
+	if req.Height == 0 && qs != nil && qs.ms != nil {
+		req.Height = qs.ms.LatestVersion()
 	}
 
 	telemetry.IncrCounter(1, "query", "count")
@@ -671,7 +671,10 @@ func (app *BaseApp) Query(req abci.RequestQuery) (res abci.ResponseQuery) {
 		return handleQueryApp(app, path, req)
 
 	case QueryPathStore:
-		return handleQueryStore(app, path, req)
+		if qs == nil || qs.ms == nil {
+			return sdkerrors.QueryResult(sdkerrors.Wrap(sdkerrors.ErrInvalidRequest, "query state is not ready"), app.trace)
+		}
+		return handleQueryStore(qs.ms, path, req, app.trace)
 
 	case QueryPathP2P:
 		return handleQueryP2P(app, path)
@@ -1115,11 +1118,11 @@ func handleQueryApp(app *BaseApp, path []string, req abci.RequestQuery) abci.Res
 		), app.trace)
 }
 
-func handleQueryStore(app *BaseApp, path []string, req abci.RequestQuery) abci.ResponseQuery {
+func handleQueryStore(ms sdk.CommitMultiStore, path []string, req abci.RequestQuery, trace bool) abci.ResponseQuery {
 	// "/store" prefix for store queries
-	queryable, ok := app.cms.(sdk.Queryable)
+	queryable, ok := ms.(sdk.Queryable)
 	if !ok {
-		return sdkerrors.QueryResult(sdkerrors.Wrap(sdkerrors.ErrUnknownRequest, "multistore doesn't support queries"), app.trace)
+		return sdkerrors.QueryResult(sdkerrors.Wrap(sdkerrors.ErrUnknownRequest, "multistore doesn't support queries"), trace)
 	}
 
 	req.Path = "/" + strings.Join(path[1:], "/")
@@ -1129,7 +1132,7 @@ func handleQueryStore(app *BaseApp, path []string, req abci.RequestQuery) abci.R
 			sdkerrors.Wrap(
 				sdkerrors.ErrInvalidRequest,
 				"cannot query with proof when height <= 1; please provide a valid height",
-			), app.trace)
+			), trace)
 	}
 
 	resp := queryable.Query(req)

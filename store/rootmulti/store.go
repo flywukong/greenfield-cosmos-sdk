@@ -434,7 +434,10 @@ func (rs *Store) ListeningEnabled(key types.StoreKey) bool {
 
 // LatestVersion returns the latest version in the store
 func (rs *Store) LatestVersion() int64 {
-	return rs.LastCommitID().Version
+	if rs.lastCommitInfo != nil {
+		return rs.lastCommitInfo.Version
+	}
+	return GetLatestVersion(rs.db)
 }
 
 // LastCommitID implements Committer/CommitStore.
@@ -637,8 +640,11 @@ func (rs *Store) DeepCopy() *Store {
 		keysByName[k] = v
 	}
 
+	// Commit replaces this metadata rather than mutating it. Keep the snapshot's
+	// height and proofs tied to its trees even after the shared DB advances.
 	return &Store{
 		db:                  rs.db,
+		lastCommitInfo:      rs.lastCommitInfo,
 		iavlCacheSize:       rs.iavlCacheSize,
 		iavlDisableFastNode: true,
 		storesParams:        storesParams,
