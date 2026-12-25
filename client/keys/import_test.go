@@ -13,6 +13,7 @@ import (
 	"github.com/cosmos/cosmos-sdk/client/flags"
 	clienttestutil "github.com/cosmos/cosmos-sdk/client/testutil"
 	"github.com/cosmos/cosmos-sdk/crypto/keyring"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	"github.com/cosmos/cosmos-sdk/testutil"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
@@ -121,21 +122,30 @@ func Test_runImportHexCmd(t *testing.T) {
 	testCases := []struct {
 		name           string
 		keyringBackend string
-		hexKey         string
+		ethKey         bool
 		keyType        string
-		expectError    bool
+		inline         bool
 	}{
 		{
 			name:           "test backend success",
 			keyringBackend: keyring.BackendTest,
-			hexKey:         "0xa3e57952e835ed30eea86a2993ac2a61c03e74f2085b3635bd94aa4d7ae0cfdf",
 			keyType:        "secp256k1",
 		},
+		{
+			name:           "secp256k1 private key file",
+			keyringBackend: keyring.BackendTest,
+			ethKey:         true,
+		},
+		{name: "reject inline hex", keyringBackend: keyring.BackendTest, keyType: "secp256k1", inline: true},
+		{name: "reject inline secp256k1", keyringBackend: keyring.BackendTest, ethKey: true, inline: true},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := ImportKeyHexCommand()
+			if tc.ethKey {
+				cmd = ImportKeyCommand()
+			}
 			cmd.Flags().AddFlagSet(Commands("home").PersistentFlags())
 			mockIn := testutil.ApplyMockIODiscardOutErr(cmd)
 
@@ -157,15 +167,25 @@ func Test_runImportHexCmd(t *testing.T) {
 				_ = os.RemoveAll(kbHome)
 			}()
 
-			cmd.SetArgs([]string{
-				"keyname1", tc.hexKey,
-				fmt.Sprintf("--%s=%s", flags.FlagKeyType, tc.keyType),
-				fmt.Sprintf("--%s=%s", flags.FlagKeyringBackend, tc.keyringBackend),
-			})
+			keyfile := filepath.Join(kbHome, "key.hex")
+			key := fmt.Sprintf("%x", secp256k1.GenPrivKey().Bytes())
+			args := []string{"keyname1", keyfile, "--" + flags.FlagKeyringBackend, tc.keyringBackend}
+			if tc.ethKey {
+				args = append(args, "--"+flagSecp256k1PrivateKey)
+			} else {
+				key = "0x" + key
+				args = append(args, "--"+flags.FlagKeyType, tc.keyType)
+			}
+			if tc.inline {
+				args[1] = key
+			} else {
+				require.NoError(t, os.WriteFile(keyfile, []byte(key+"\n"), 0o600))
+			}
+			cmd.SetArgs(args)
 
 			err = cmd.ExecuteContext(ctx)
-			if tc.expectError {
-				require.Error(t, err)
+			if tc.inline {
+				require.EqualError(t, err, "cannot read private key file; provide a file path")
 			} else {
 				require.NoError(t, err)
 			}
